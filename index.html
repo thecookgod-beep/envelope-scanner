@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Envelopes">
+<title>Envelope Scanner</title>
+<style>
+:root{--bg:#f1f4f5;--fg:#14212b;--card:#fff;--line:#c9d2d8;--ac:#0e6b6b;--acfg:#fff;--mut:#5d6b75}
+@media(prefers-color-scheme:dark){:root{--bg:#10171c;--fg:#e8eef1;--card:#192229;--line:#30404a;--ac:#4cc3c0;--acfg:#06201f;--mut:#93a4af}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,-apple-system,sans-serif;padding:max(16px,env(safe-area-inset-top)) 16px calc(32px + env(safe-area-inset-bottom));max-width:720px;margin-inline:auto}
+h1{font:600 1.6rem/1.2 ui-serif,Georgia,serif;margin:8px 0 4px}
+p.sub{margin:0 0 20px;color:var(--mut)}
+.scan{display:block;width:100%;padding:22px;border:0;border-radius:14px;background:var(--ac);color:var(--acfg);font:600 1.2rem system-ui;cursor:pointer}
+.row{display:flex;gap:10px;margin:10px 0 18px}
+button.alt{flex:1;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--fg);font:inherit;cursor:pointer}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--ac);outline-offset:2px}
+#status{min-height:1.5em;color:var(--mut);margin-bottom:8px}
+.wrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+table{width:100%;border-collapse:collapse}
+th,td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--mut);font-size:.9rem}
+tr:last-child td{border-bottom:0}
+td.num{font:500 .95rem ui-monospace,Menlo,monospace;white-space:nowrap}
+tbody tr{cursor:pointer}
+.empty{padding:22px;color:var(--mut);text-align:center}
+dialog{width:min(92vw,460px);border:0;border-radius:14px;padding:20px;background:var(--card);color:var(--fg)}
+dialog::backdrop{background:rgba(0,0,0,.5)}
+label{display:block;margin:12px 0 4px;font-weight:600}
+input,select{width:100%;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit}
+details{margin-top:12px;color:var(--mut)}
+pre{white-space:pre-wrap;font-size:.85rem;margin:6px 0 0}
+.btns{display:flex;gap:10px;margin-top:18px}
+.btns button{flex:1;padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:inherit;cursor:pointer}
+.btns .go{background:var(--ac);color:var(--acfg);border-color:var(--ac);font-weight:600}
+.btns .del{flex:0 0 auto;color:#c0392b}
+</style>
+</head>
+<body>
+<h1>Envelope scanner</h1>
+<p class="sub">Photograph an envelope. Check the details. Save it to the table.</p>
+
+<input id="cam" type="file" accept="image/*" capture="environment" hidden>
+<input id="pick" type="file" accept="image/*" hidden>
+<button class="scan" id="scanBtn">Scan envelope</button>
+<div class="row">
+  <button class="alt" id="pickBtn">Choose photo</button>
+  <button class="alt" id="addBtn">Add by hand</button>
+</div>
+<div id="status" role="status" aria-live="polite"></div>
+
+<div class="wrap"><table>
+  <thead><tr><th>File type</th><th>Name</th><th>Storage number</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table><div class="empty" id="empty">No files saved yet.</div></div>
+<div class="row" style="margin-top:14px">
+  <button class="alt" id="csvBtn">Download CSV</button>
+  <button class="alt" id="copyBtn">Copy table</button>
+</div>
+
+<dialog id="dlg">
+  <form method="dialog" id="form">
+    <label for="f-type">File type</label>
+    <select id="f-type"></select>
+    <label for="f-name">Name</label>
+    <input id="f-name" autocomplete="off">
+    <label for="f-num">Storage number</label>
+    <input id="f-num" autocomplete="off" autocapitalize="characters">
+    <details><summary>Text the scanner read</summary><pre id="f-raw"></pre></details>
+    <div class="btns">
+      <button type="button" class="del" id="delBtn">Delete</button>
+      <button type="button" id="cancelBtn">Cancel</button>
+      <button type="submit" class="go">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+const TYPES = ['Will', 'Power of Attorney', 'Deeds', 'Other'];
+// Adjust to match your real storage numbers: optional 1-4 letter prefix, then 3+ digits (e.g. 12345, WL-0042)
+const STORAGE_RE = /\b(?:[A-Za-z]{1,4}[-\/]?)?\d{3,}\b/;
+const KEY = 'envelope-scanner-files';
+const $ = s => document.querySelector(s);
+let files = [];
+try { files = JSON.parse(localStorage.getItem(KEY) || '[]'); } catch (e) {}
+let editing = null;
+
+function save() { try { localStorage.setItem(KEY, JSON.stringify(files)); } catch (e) {} }
+function status(t) { $('#status').textContent = t; }
+
+function parse(text) {
+  const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
+  const all = lines.join(' ').toLowerCase();
+  let type = 'Other';
+  if (/power of attorney|\blpa\b/.test(all)) type = 'Power of Attorney';
+  else if (/\bdeeds?\b/.test(all)) type = 'Deeds';
+  else if (/\bwill\b/.test(all)) type = 'Will';
+  let num = '', numLine = null;
+  for (const l of lines) {
+    const m = l.match(STORAGE_RE);
+    if (m) { num = m[0].toUpperCase(); numLine = l; break; }
+  }
+  const skip = ['will', 'deed', 'deeds', 'power of attorney', 'lpa', 'last will and testament'];
+  const name = lines.find(l => l !== numLine && !skip.includes(l.toLowerCase()) &&
+    (l.match(/\p{L}/gu) || []).length >= 3) || '';
+  return { type, name, num };
+}
+
+function loadImg(file) {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => res(img);
+    img.onerror = rej;
+    img.src = URL.createObjectURL(file);
+  });
+}
+
+async function scan(file) {
+  if (!file) return;
+  try {
+    status('Preparing photo…');
+    const img = await loadImg(file);
+    const s = Math.min(1, 1800 / Math.max(img.width, img.height));
+    const c = document.createElement('canvas');
+    c.width = Math.round(img.width * s);
+    c.height = Math.round(img.height * s);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    const r = await Tesseract.recognize(c, 'eng', {
+      logger: m => { if (m.status === 'recognizing text') status('Reading text… ' + Math.round(m.progress * 100) + '%'); else status('Loading reader (first scan takes longer)…'); }
+    });
+    status('');
+    openForm({ id: null, ...parse(r.data.text), raw: r.data.text });
+  } catch (e) {
+    status('Could not read that photo. Check your connection and try again.');
+  }
+}
+
+function render() {
+  const tb = $('#rows');
+  tb.replaceChildren();
+  files.forEach(f => {
+    const tr = document.createElement('tr');
+    [f.type, f.name || '(no name)', f.num].forEach((v, i) => {
+      const td = document.createElement('td');
+      td.textContent = v; if (i === 2) td.className = 'num';
+      tr.appendChild(td);
+    });
+    tr.onclick = () => openForm(f);
+    tb.appendChild(tr);
+  });
+  $('#empty').style.display = files.length ? 'none' : 'block';
+}
+
+function openForm(f) {
+  editing = f;
+  $('#f-type').value = f.type;
+  $('#f-name').value = f.name;
+  $('#f-num').value = f.num;
+  $('#f-raw').textContent = f.raw || '(added by hand)';
+  $('#delBtn').style.display = f.id ? '' : 'none';
+  $('#dlg').showModal();
+}
+
+$('#f-type').append(...TYPES.map(t => new Option(t, t)));
+$('#form').onsubmit = () => {
+  const rec = { id: editing.id || Date.now(), type: $('#f-type').value, name: $('#f-name').value.trim(), num: $('#f-num').value.trim().toUpperCase() };
+  const i = files.findIndex(x => x.id === rec.id);
+  if (i >= 0) files[i] = rec; else files.unshift(rec);
+  save(); render();
+};
+$('#cancelBtn').onclick = () => $('#dlg').close();
+$('#delBtn').onclick = () => {
+  files = files.filter(x => x.id !== editing.id);
+  save(); render(); $('#dlg').close();
+};
+
+$('#scanBtn').onclick = () => $('#cam').click();
+$('#pickBtn').onclick = () => $('#pick').click();
+$('#addBtn').onclick = () => openForm({ id: null, type: 'Other', name: '', num: '' });
+for (const id of ['#cam', '#pick']) $(id).onchange = e => { scan(e.target.files[0]); e.target.value = ''; };
+
+function csvText() {
+  const q = s => '"' + String(s).replace(/"/g, '""') + '"';
+  return ['File Type,Name,Storage Number', ...files.map(f => [f.type, f.name, f.num].map(q).join(','))].join('\r\n');
+}
+$('#csvBtn').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['\ufeff' + csvText()], { type: 'text/csv' }));
+  a.download = 'stored-files.csv';
+  a.click();
+};
+$('#copyBtn').onclick = async () => {
+  const tsv = ['File Type\tName\tStorage Number', ...files.map(f => [f.type, f.name, f.num].join('\t'))].join('\n');
+  try { await navigator.clipboard.writeText(tsv); status('Table copied. Paste it into Excel or Notes.'); }
+  catch (e) { status('Copy was blocked. Use Download CSV instead.'); }
+};
+render();
+</script>
+</body>
+</html>
